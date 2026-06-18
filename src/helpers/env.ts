@@ -31,6 +31,8 @@ export const env = {
   litellmBaseUrl: () => required('LITELLM_BASE_URL'),
   litellmApiKey: () => required('LITELLM_API_KEY'),
   litellmModel: () => required('LITELLM_MODEL'),
+  // Whole-article polish pass is opt-in (extra latency); only the exact "true" enables it.
+  polishEnabled: () => process.env.POLISH_ENABLED === 'true',
   authSecret: () => required('AUTH_SECRET'),
   // Vercel Blob auth resolves automatically from VERCEL_OIDC_TOKEN + BLOB_STORE_ID (no RW token needed).
 };

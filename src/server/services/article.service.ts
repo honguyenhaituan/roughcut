@@ -2,36 +2,18 @@ import 'server-only';
 import type { Prisma } from '@/generated/prisma/client';
 import { articleRepository } from '@/server/repositories/article.repository';
 import { parseFiles } from './parse.service';
-import { segmentSources } from './resegment.service';
 import { mediaService } from './media.service';
-import { plan, draftSection, resolveProvenance } from './generation.service';
+import { resolveProvenance, draftSubsection } from './generation.service';
+import { jobService } from './job.service';
+import { flattenLeaves } from './draft-leaves';
 import {
   contentSchema,
   articleStatusEnum,
+  emptyArticleContent,
   type ArticleContent,
   type Segment,
   type Media,
 } from '@/server/validations/article.schema';
-
-const POOL = 4;
-
-async function pooled<T, R>(
-  items: T[],
-  n: number,
-  fn: (t: T) => Promise<R>,
-): Promise<R[]> {
-  const out: R[] = new Array(items.length);
-  let i = 0;
-  await Promise.all(
-    Array.from({ length: Math.min(n, items.length) }, async () => {
-      while (i < items.length) {
-        const idx = i++;
-        out[idx] = await fn(items[idx]);
-      }
-    }),
-  );
-  return out;
-}
 
 function sanitizeContent(
   content: ArticleContent,
@@ -60,6 +42,15 @@ function sanitizeContent(
     sections: content.sections.map((s) => ({
       ...fix(s),
       body: s.body.map(fix),
+      ...(s.subsections
+        ? {
+            subsections: s.subsections.map((ss) => ({
+              ...fix(ss),
+              body: ss.body.map(fix),
+              ...(ss.tips ? { tips: ss.tips.map(fix) } : {}),
+            })),
+          }
+        : {}),
     })),
     keyFacts: content.keyFacts.map(fix),
     bestFor: content.bestFor.map(fix),
@@ -71,42 +62,33 @@ function sanitizeContent(
 }
 
 export const articleService = {
-  async createFromFiles(
+  async createShellFromFiles(
     userId: string,
     files: { name: string; buffer: Buffer; mimeType: string }[],
   ) {
-    const {
-      segments: syntactic,
-      sources,
-      images,
-      truncated: parseTruncated,
-      skipped,
-    } = await parseFiles(files);
-    if (syntactic.length === 0) {
+    const { segments, sources, images, truncated, skipped } =
+      await parseFiles(files);
+    if (segments.length === 0) {
       throw new Error(
         skipped[0]?.reason ?? 'No usable text found in the uploaded files',
       );
     }
-    // AI regroups the syntactic fragments into semantically-coherent segments;
-    // falls back to the syntactic split on any LLM/validation failure.
-    const { segments, truncated } = await segmentSources(sources, {
-      segments: syntactic,
-      truncated: parseTruncated,
-    });
+    // Parse + image upload are local (no LLM); the slow segment/plan calls run
+    // in the workflow. The shell row exists immediately so the page is F5-safe.
     const media = images.length
       ? await mediaService.uploadExtracted(images)
       : [];
-    const { title, articleType, content } = await plan(segments);
     const article = await articleRepository.create({
       userId,
-      title: title || 'Untitled',
-      articleType,
-      status: 'planned',
-      content: content as unknown as Prisma.InputJsonValue,
+      title: 'Untitled',
+      status: 'planning',
+      content: emptyArticleContent() as unknown as Prisma.InputJsonValue,
       sourceSegments: segments as unknown as Prisma.InputJsonValue,
+      rawSources: sources as unknown as Prisma.InputJsonValue,
       media: media as unknown as Prisma.InputJsonValue,
     });
-    return { article, truncated, skipped };
+    const job = await jobService.startGuarded(article.id, 'plan');
+    return { articleId: article.id, jobId: job.id, truncated, skipped };
   },
 
   get: (id: string, userId: string) =>
@@ -143,6 +125,8 @@ export const articleService = {
       title: a.title,
       content: a.content as ArticleContent,
       media: a.media as Media[],
+      articleType: a.articleType,
+      publishedAt: a.publishedAt ? a.publishedAt.toISOString() : null,
     };
   },
 
@@ -189,53 +173,147 @@ export const articleService = {
     return item;
   },
 
-  async draftSections(id: string, userId: string, sectionIds?: string[]) {
+  async beginDraft(id: string, userId: string, sectionIds?: string[]) {
     const article = await articleRepository.findByIdForUser(id, userId);
     if (!article) throw new Error('NOT_FOUND');
+    const content = article.content as ArticleContent;
+    const targetSections = content.sections.filter(
+      (s) => !sectionIds || sectionIds.includes(s.id),
+    );
+    // The draft unit is the leaf (subsection, or a section with none), so the
+    // job is sized and seeded by leaves — not by top-level sections.
+    const leaves = flattenLeaves({
+      ...content,
+      sections: targetSections,
+    });
+    const job = await jobService.startGuarded(id, 'draft');
+    await jobService.setTotal(job.id, leaves.length);
+    await jobService.seedSections(
+      job.id,
+      leaves.map((l) => ({
+        id: l.id,
+        heading: l.heading,
+        status: 'pending' as const,
+      })),
+    );
     await articleRepository.update(id, userId, { status: 'drafting' });
-    // Per-section errors are absorbed below; this guards the surrounding work so
-    // a soft failure can't strand the row in `drafting` (a hard timeout can —
-    // the client offers a "retry drafting" affordance for that case).
-    try {
-      const content = article.content as ArticleContent;
-      const segments = article.sourceSegments as Segment[];
-      const targets = content.sections.filter(
-        (s) => !sectionIds || sectionIds.includes(s.id),
-      );
-      const outline = content.sections.map((s) => s.heading);
-      const results = await pooled(targets, POOL, async (s) => {
-        try {
-          const body = await draftSection({
-            heading: s.heading,
-            intent: s.intent,
-            hook: content.hookSubtitle.text,
-            outline,
-            segments,
-            assignedIds: s.sourceSegmentIds,
-          });
-          return { id: s.id, body, draftError: false };
-        } catch {
-          return { id: s.id, body: [], draftError: true };
-        }
-      });
-      const byId = new Map(results.map((r) => [r.id, r]));
+    return { jobId: job.id, leaves };
+  },
+
+  async regenerateSection(
+    id: string,
+    userId: string,
+    sectionId: string,
+    subsectionId?: string,
+  ) {
+    const article = await articleRepository.findByIdForUser(id, userId);
+    if (!article) throw new Error('NOT_FOUND');
+    const content = article.content as ArticleContent;
+    const segments = article.sourceSegments as Segment[];
+    const section = content.sections.find((s) => s.id === sectionId);
+    if (!section) throw new Error('SECTION_NOT_FOUND');
+
+    const articleIntro = content.intro.text;
+    const subs = section.subsections ?? [];
+    if (subsectionId && !subs.some((ss) => ss.id === subsectionId)) {
+      throw new Error('SUBSECTION_NOT_FOUND');
+    }
+
+    const segmentsById = new Map(segments.map((s) => [s.id, s]));
+
+    // Flat section (no subsections): draft the section's own body as a leaf.
+    if (subs.length === 0) {
+      const assigned = section.sourceSegmentIds
+        .map((sid) => segmentsById.get(sid))
+        .filter((s): s is Segment => Boolean(s));
+      let body: ArticleContent['sections'][number]['body'];
+      let draftError: boolean;
+      try {
+        body = await draftSubsection({
+          heading: section.heading,
+          intent: section.intent ?? '',
+          articleIntro,
+          sectionHeading: section.heading,
+          siblingHeadings: [],
+          prevHeading: undefined,
+          nextHeading: undefined,
+          segments: assigned,
+        });
+        draftError = false;
+      } catch {
+        body = section.body;
+        draftError = true;
+      }
       content.sections = content.sections.map((s) =>
-        byId.has(s.id)
-          ? {
-              ...s,
-              body: byId.get(s.id)!.body,
-              draftError: byId.get(s.id)!.draftError,
-            }
-          : s,
+        s.id === sectionId ? { ...s, body, draftError } : s,
       );
       await articleRepository.update(id, userId, {
         content: content as unknown as Prisma.InputJsonValue,
-        status: 'ready',
       });
       return articleRepository.findByIdForUser(id, userId);
-    } catch (e) {
-      await articleRepository.update(id, userId, { status: 'ready' });
-      throw e;
     }
+
+    const targets = subsectionId
+      ? subs.filter((ss) => ss.id === subsectionId)
+      : subs;
+    const siblingHeadings = subs.map((ss) => ss.heading);
+
+    const redraft = async (
+      ss: NonNullable<
+        ArticleContent['sections'][number]['subsections']
+      >[number],
+    ) => {
+      const idx = subs.findIndex((x) => x.id === ss.id);
+      const assigned = ss.sourceSegmentIds
+        .map((sid) => segmentsById.get(sid))
+        .filter((s): s is Segment => Boolean(s));
+      try {
+        const body = await draftSubsection({
+          heading: ss.heading,
+          intent: ss.intent ?? '',
+          articleIntro,
+          sectionHeading: section.heading,
+          siblingHeadings,
+          prevHeading: idx > 0 ? subs[idx - 1].heading : undefined,
+          nextHeading:
+            idx < subs.length - 1 ? subs[idx + 1].heading : undefined,
+          segments: assigned,
+        });
+        return { ...ss, body, draftError: false };
+      } catch {
+        return { ...ss, body: ss.body, draftError: true };
+      }
+    };
+
+    const targetIds = new Set(targets.map((ss) => ss.id));
+    const redrafted = new Map(
+      await Promise.all(
+        targets.map(async (ss) => [ss.id, await redraft(ss)] as const),
+      ),
+    );
+
+    content.sections = content.sections.map((s) =>
+      s.id === sectionId
+        ? {
+            ...s,
+            subsections: subs.map((ss) =>
+              targetIds.has(ss.id) ? redrafted.get(ss.id)! : ss,
+            ),
+          }
+        : s,
+    );
+    await articleRepository.update(id, userId, {
+      content: content as unknown as Prisma.InputJsonValue,
+    });
+    return articleRepository.findByIdForUser(id, userId);
+  },
+
+  async beginReplan(id: string, userId: string) {
+    const article = await articleRepository.findByIdForUser(id, userId);
+    if (!article) throw new Error('NOT_FOUND');
+    if (!article.rawSources) throw new Error('NO_RAW_SOURCES');
+    const job = await jobService.startGuarded(id, 'plan');
+    await articleRepository.update(id, userId, { status: 'planning' });
+    return { jobId: job.id };
   },
 };

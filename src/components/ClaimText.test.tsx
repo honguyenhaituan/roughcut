@@ -62,7 +62,7 @@ describe('ClaimText status marker', () => {
     expect(marker(container).className).toContain('border-dashed');
   });
 
-  it('verified → filled marker with a check', () => {
+  it('verified → filled marker with a check icon', () => {
     const c = { ...base, verified: true };
     const { container } = render(
       <ClaimText
@@ -73,7 +73,7 @@ describe('ClaimText status marker', () => {
       />,
     );
     expect(marker(container).className).toContain('bg-green-500');
-    expect(marker(container).textContent).toBe('✓');
+    expect(marker(container).querySelector('svg')).not.toBeNull();
   });
 
   it('clicking the marker toggles verified', () => {
@@ -106,13 +106,14 @@ describe('ClaimText selection + source', () => {
     expect(onSelect).toHaveBeenCalledWith(base);
   });
 
-  it('selected → row highlight by provenance', () => {
+  it('selected → row highlight by provenance (background tint, no border)', () => {
     const { container } = render(
       <ClaimText claim={base} isSelected onSelect={noop} onChange={noop} />,
     );
     const row = container.querySelector('[data-claim-row]') as HTMLElement;
     expect(row.className).toContain('bg-green-50');
-    expect(row.className).toContain('ring-1');
+    // No ring/border — editing stays visually quiet.
+    expect(row.className).not.toContain('ring-1');
   });
 });
 
@@ -142,6 +143,50 @@ describe('ClaimText delete', () => {
     expect(button).not.toBeNull();
     fireEvent.click(button as HTMLElement);
     expect(onDelete).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('ClaimText accessibility', () => {
+  it('marks the editable as a labelled textbox and anchors the row by claim id', () => {
+    const { container } = render(
+      <ClaimText
+        claim={base}
+        isSelected={false}
+        onSelect={noop}
+        onChange={noop}
+      />,
+    );
+    const editable = text(container);
+    expect(editable.getAttribute('role')).toBe('textbox');
+    expect(editable.getAttribute('aria-label')).toBe('Edit claim');
+    const row = container.querySelector('[data-claim-row]') as HTMLElement;
+    expect(row.getAttribute('data-claim-id')).toBe('c1');
+  });
+
+  it('describes the Enter-to-split hint only when splitting is enabled', () => {
+    const { container, rerender } = render(
+      <ClaimText
+        claim={base}
+        isSelected={false}
+        onSelect={noop}
+        onChange={noop}
+      />,
+    );
+    expect(text(container).getAttribute('aria-describedby')).toBeNull();
+    rerender(
+      <ClaimText
+        claim={base}
+        isSelected={false}
+        onSelect={noop}
+        onChange={noop}
+        onSplit={noop}
+      />,
+    );
+    const describedBy = text(container).getAttribute('aria-describedby');
+    expect(describedBy).toBeTruthy();
+    expect(container.querySelector(`#${describedBy}`)?.textContent).toMatch(
+      /split/i,
+    );
   });
 });
 

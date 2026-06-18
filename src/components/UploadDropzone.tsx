@@ -2,6 +2,7 @@
 
 import { useRef, useState, type DragEvent, type ChangeEvent } from 'react';
 import { useRouter } from 'next/navigation';
+import { Icon } from './Icon';
 
 const ACCEPTED_EXTS = ['.docx', '.txt', '.md'];
 const ACCEPT_ATTR = ACCEPTED_EXTS.join(',');
@@ -134,9 +135,9 @@ export default function UploadDropzone() {
                   e.stopPropagation();
                   removeFile(f.name);
                 }}
-                className="ml-0.5 flex size-4 items-center justify-center rounded-full text-zinc-400 hover:bg-zinc-100 hover:text-zinc-600"
+                className="ml-0.5 flex size-5 items-center justify-center rounded-full text-zinc-400 hover:bg-zinc-100 hover:text-zinc-600"
               >
-                ×
+                <Icon name="x" size={12} />
               </button>
             </li>
           ))}

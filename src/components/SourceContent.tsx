@@ -26,8 +26,8 @@ export function SourceContent({ claim, segments }: Props) {
           key={seg.id}
           className="rounded-md border border-zinc-200 bg-zinc-50 p-3"
         >
-          <p className="mb-1 text-xs text-zinc-400">
-            {seg.id} · {seg.fileName}
+          <p className="mb-1 text-xs font-medium text-zinc-500">
+            {seg.fileName}
           </p>
           <p className="text-sm leading-relaxed text-zinc-700">{seg.text}</p>
         </li>

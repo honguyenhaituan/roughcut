@@ -1,6 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { start } from 'workflow/api';
 import { getSessionUser } from '@/server/auth';
 import { articleService } from '@/server/services/article.service';
+import { jobService } from '@/server/services/job.service';
+import { planWorkflow } from '@/workflows/plan.workflow';
 
 export const maxDuration = 60;
 
@@ -11,7 +14,7 @@ export async function POST(req: NextRequest) {
   const form = await req.formData();
   const files = form
     .getAll('files')
-    .filter((f): f is File => f instanceof File);
+    .filter((f): f is File => typeof f !== 'string');
   if (!files.length)
     return NextResponse.json({ error: 'No files uploaded' }, { status: 400 });
   const buffers = await Promise.all(
@@ -22,9 +25,11 @@ export async function POST(req: NextRequest) {
     })),
   );
   try {
-    const { article, truncated, skipped } =
-      await articleService.createFromFiles(user.userId, buffers);
-    return NextResponse.json({ id: article.id, truncated, skipped });
+    const { articleId, jobId, truncated, skipped } =
+      await articleService.createShellFromFiles(user.userId, buffers);
+    const run = await start(planWorkflow, [articleId, jobId]);
+    await jobService.setRunId(jobId, run.runId);
+    return NextResponse.json({ id: articleId, truncated, skipped });
   } catch (e) {
     return NextResponse.json({ error: (e as Error).message }, { status: 422 });
   }

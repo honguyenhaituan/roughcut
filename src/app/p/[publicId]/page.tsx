@@ -2,6 +2,7 @@ import type { Metadata } from 'next';
 import { notFound } from 'next/navigation';
 import { articleService } from '@/server/services/article.service';
 import { ArticleReader } from '@/components/ArticleReader';
+import { PublicChrome } from '@/components/PublicChrome';
 
 interface Props {
   params: Promise<{ publicId: string }>;
@@ -32,8 +33,13 @@ export default async function PublicArticlePage({ params }: Props) {
   if (!a) notFound();
 
   return (
-    <div className="min-h-screen bg-white">
-      <ArticleReader title={a.title} content={a.content} media={a.media} />
-    </div>
+    <PublicChrome>
+      <ArticleReader
+        title={a.title}
+        content={a.content}
+        media={a.media}
+        meta={{ publishedAt: a.publishedAt, articleType: a.articleType }}
+      />
+    </PublicChrome>
   );
 }

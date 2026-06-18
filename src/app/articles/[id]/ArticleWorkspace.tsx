@@ -1,11 +1,24 @@
 'use client';
 
 import { useState, useEffect, useRef, useCallback } from 'react';
-import type { ArticleContent, Claim, Segment, Media } from '@/types';
-import { replaceClaim } from '@/lib/article-content';
+import type {
+  ArticleContent,
+  ArticleStatus,
+  Claim,
+  Segment,
+  Media,
+} from '@/types';
+import {
+  replaceClaim,
+  contentStats,
+  unverifiedClaimIds,
+  allClaims,
+} from '@/lib/article-content';
 import { ArticleEditor } from '@/components/ArticleEditor';
 import { ArticleReader } from '@/components/ArticleReader';
 import { SkeletonReview, type DraftPhase } from '@/components/SkeletonReview';
+import { GenerationProgress } from '@/components/GenerationProgress';
+import { useArticleJob, type JobView } from '@/hooks/useArticleJob';
 import { AppHeader } from '@/components/AppHeader';
 import { PublishControl } from '@/components/PublishControl';
 import { SummaryBar } from '@/components/SummaryBar';
@@ -15,7 +28,7 @@ interface ArticleRow {
   id: string;
   title: string;
   articleType: string;
-  status: 'planned' | 'drafting' | 'ready';
+  status: ArticleStatus;
   content: ArticleContent;
   sourceSegments: Segment[];
   media: Media[];
@@ -25,11 +38,15 @@ interface ArticleRow {
 
 interface Props {
   article: ArticleRow;
+  initialJob: JobView | null;
 }
 
-type SaveState = 'idle' | 'saving' | 'saved';
+type SaveState = 'idle' | 'saving' | 'saved' | 'error';
 
-export default function ArticleWorkspace({ article: initial }: Props) {
+export default function ArticleWorkspace({
+  article: initial,
+  initialJob,
+}: Props) {
   const [article, setArticle] = useState<ArticleRow>(initial);
   const [title, setTitle] = useState(initial.title);
   const [content, setContent] = useState<ArticleContent>(initial.content);
@@ -37,7 +54,6 @@ export default function ArticleWorkspace({ article: initial }: Props) {
   const [media, setMedia] = useState<Media[]>(initial.media);
   const [selectedClaim, setSelectedClaim] = useState<Claim | null>(null);
   const [saveState, setSaveState] = useState<SaveState>('idle');
-  const [draftRetryError, setDraftRetryError] = useState(false);
   const [mode, setMode] = useState<'edit' | 'preview'>('edit');
 
   // Outline draft state — lifted from SkeletonReview so the draft action can
@@ -73,19 +89,22 @@ export default function ArticleWorkspace({ article: initial }: Props) {
   const serverWriteInFlight = useRef(false);
 
   // Persist title + content; driven by the debounced autosave effect below.
+  // On failure the edits stay in React state (nothing is discarded) and the
+  // header surfaces a retry — a silent failure here is a data-loss path.
   const doSave = useCallback(async () => {
     if (serverWriteInFlight.current) return;
     setSaveState('saving');
     try {
-      await fetch(`/api/articles/${article.id}`, {
+      const res = await fetch(`/api/articles/${article.id}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ title, content }),
       });
+      if (!res.ok) throw new Error('save failed');
       setSaveState('saved');
-      setTimeout(() => setSaveState('idle'), 2000);
+      setTimeout(() => setSaveState((s) => (s === 'saved' ? 'idle' : s)), 2000);
     } catch {
-      setSaveState('idle');
+      setSaveState('error');
     }
   }, [article.id, title, content]);
 
@@ -96,6 +115,44 @@ export default function ArticleWorkspace({ article: initial }: Props) {
   const endServerWrite = useCallback(() => {
     serverWriteInFlight.current = false;
   }, []);
+
+  const { job, refresh: refreshJob } = useArticleJob(initial.id, initialJob);
+  const syncingRef = useRef(false);
+
+  // Full re-sync from the server row when a working job completes — pulls the
+  // freshly generated content/segments/status that the poll endpoint omits.
+  const syncFromServer = useCallback((full: ArticleRow) => {
+    setArticle((prev) => ({ ...prev, ...full }));
+    setContent(full.content);
+    setTitle(full.title);
+    setStatus(full.status);
+    setMedia(full.media);
+  }, []);
+
+  useEffect(() => {
+    const working = status === 'planning' || status === 'drafting';
+    if (!working || job?.status !== 'completed' || syncingRef.current) return;
+    syncingRef.current = true;
+    // Hold the server-write gate across the fetch so the debounced autosave
+    // can't PATCH stale content over the freshly synced row mid-flight.
+    beginServerWrite();
+    (async () => {
+      try {
+        const res = await fetch(`/api/articles/${initial.id}`);
+        if (res.ok) syncFromServer((await res.json()) as ArticleRow);
+      } finally {
+        endServerWrite();
+        syncingRef.current = false;
+      }
+    })();
+  }, [
+    job,
+    status,
+    initial.id,
+    syncFromServer,
+    beginServerWrite,
+    endServerWrite,
+  ]);
 
   // Debounced autosave whenever title or content changes (skip first render)
   useEffect(() => {
@@ -124,38 +181,47 @@ export default function ArticleWorkspace({ article: initial }: Props) {
     [],
   );
 
-  // The draft/regenerate response doesn't carry the publish fields, and
-  // publishing state is unchanged by drafting — preserve it via a merge.
-  const applyDrafted = useCallback(
-    (updated: Omit<ArticleRow, 'published' | 'publicId'>) => {
-      setArticle((prev) => ({ ...prev, ...updated }));
-      setContent(updated.content as ArticleContent);
-      setTitle(updated.title);
-      setStatus(updated.status as 'planned' | 'drafting' | 'ready');
+  // Start (or restart) the draft workflow. The route returns immediately; the
+  // job poll drives the progress view and the completion sync above.
+  const triggerDraft = useCallback(
+    async (sectionIds?: string[]) => {
+      setStatus('drafting');
+      try {
+        await fetch(`/api/articles/${initial.id}/draft`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(sectionIds ? { sectionIds } : {}),
+        });
+      } finally {
+        await refreshJob();
+      }
     },
-    [],
+    [initial.id, refreshJob],
   );
 
-  // Recovery for #2: if a draft run was interrupted (e.g. serverless timeout)
-  // the row can be left in `drafting`; let the user re-trigger it.
-  const retryDraft = useCallback(async () => {
-    setDraftRetryError(false);
-    setStatus('drafting');
-    beginServerWrite();
+  // Retry only the sections still missing prose or flagged with a draft error;
+  // a fresh run (all empty) drafts everything.
+  const retryDraft = useCallback(() => {
+    const ids = content.sections
+      .filter((s) => s.body.length === 0 || s.draftError)
+      .map((s) => s.id);
+    return triggerDraft(ids.length ? ids : undefined);
+  }, [content.sections, triggerDraft]);
+
+  const retryPlan = useCallback(async () => {
+    setStatus('planning');
     try {
-      const res = await fetch(`/api/articles/${article.id}/draft`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({}),
-      });
-      if (!res.ok) throw new Error('draft failed');
-      applyDrafted((await res.json()) as ArticleRow);
-    } catch {
-      setDraftRetryError(true);
+      await fetch(`/api/articles/${initial.id}/plan`, { method: 'POST' });
     } finally {
-      endServerWrite();
+      await refreshJob();
     }
-  }, [article.id, applyDrafted, beginServerWrite, endServerWrite]);
+  }, [initial.id, refreshJob]);
+
+  // SkeletonReview has already PATCH-saved edits and POSTed /draft; this only
+  // flips the view to the progress UI and kicks off polling.
+  const onDraftStarted = useCallback(() => {
+    void triggerDraft(undefined);
+  }, [triggerDraft]);
 
   // Return to the skeleton/plan view to add, remove, or relink sections.
   // Optimistic: switch the view immediately, then persist the status so a reload
@@ -173,6 +239,25 @@ export default function ArticleWorkspace({ article: initial }: Props) {
       // memory across a reload.
     }
   }, [article.id]);
+
+  // Walk the AI-added, still-unverified claims top-to-bottom: switch to edit
+  // mode, select the claim (opens its source in the rail) and scroll to it.
+  const unverifiedCursor = useRef(0);
+  const jumpToNextUnverified = useCallback(() => {
+    const ids = unverifiedClaimIds(content);
+    if (ids.length === 0) return;
+    setMode('edit');
+    const i = unverifiedCursor.current % ids.length;
+    unverifiedCursor.current = i + 1;
+    const id = ids[i];
+    const target = allClaims(content).find((c) => c.id === id) ?? null;
+    setSelectedClaim(target);
+    requestAnimationFrame(() => {
+      document
+        .querySelector(`[data-claim-id="${id}"]`)
+        ?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    });
+  }, [content]);
 
   const headerRight =
     status === 'planned' ? (
@@ -197,21 +282,30 @@ export default function ArticleWorkspace({ article: initial }: Props) {
                 : 'Draft all sections'}
         </button>
       </>
-    ) : status === 'drafting' ? (
-      <span className="flex items-center gap-1.5 text-xs font-medium text-amber-600">
-        <span className="size-1.5 animate-pulse rounded-full bg-amber-500" />
-        Drafting…
-      </span>
-    ) : (
+    ) : status === 'ready' ? (
       <>
-        <span className="w-14 text-xs text-zinc-400" aria-live="polite">
-          {saveState === 'saving'
-            ? 'Saving…'
-            : saveState === 'saved'
-              ? 'Saved'
-              : ''}
-        </span>
-        <SummaryBar content={content} />
+        {saveState === 'error' ? (
+          <button
+            type="button"
+            onClick={doSave}
+            className="flex items-center gap-1 rounded text-xs font-medium text-red-600 transition hover:bg-red-50"
+          >
+            Couldn&apos;t save · Retry
+          </button>
+        ) : (
+          <span className="w-14 text-xs text-zinc-400" aria-live="polite">
+            {saveState === 'saving'
+              ? 'Saving…'
+              : saveState === 'saved'
+                ? 'Saved'
+                : ''}
+          </span>
+        )}
+        <SummaryBar
+          content={content}
+          className="hidden lg:flex"
+          onJumpUnverified={jumpToNextUnverified}
+        />
 
         <div className="flex rounded-md border border-zinc-200 bg-white p-0.5 text-xs font-medium">
           <button
@@ -242,56 +336,40 @@ export default function ArticleWorkspace({ article: initial }: Props) {
             articleId={initial.id}
             published={initial.published}
             publicId={initial.publicId}
+            unverifiedCount={contentStats(content).unverified}
           />
         </div>
       </>
-    );
+    ) : null;
 
   return (
     <div className="min-h-screen bg-zinc-50">
-      <AppHeader back wide right={headerRight} />
+      <AppHeader
+        back
+        wide
+        title={status === 'ready' || status === 'planned' ? title : undefined}
+        right={headerRight}
+      />
+
+      {(status === 'planning' || status === 'drafting') &&
+        (job ? (
+          <GenerationProgress
+            job={job}
+            onRetry={status === 'planning' ? retryPlan : retryDraft}
+          />
+        ) : (
+          <div className="mx-auto max-w-xl px-4 py-20 text-center text-sm text-zinc-500">
+            Starting…
+          </div>
+        ))}
 
       {status === 'planned' && (
         <SkeletonReview
           article={{ ...article, content, title }}
-          onDrafted={applyDrafted}
+          onDraftStarted={onDraftStarted}
           registerDraft={registerPlanDraft}
           onStateChange={onPlanStateChange}
         />
-      )}
-
-      {status === 'drafting' && (
-        <div>
-          <div className="mx-auto max-w-6xl px-4 pt-6">
-            <div className="mb-2 flex items-center justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800">
-              <span>
-                Drafting sections… this can take a moment.
-                {draftRetryError && ' Something went wrong — try again.'}
-              </span>
-              <button
-                type="button"
-                onClick={retryDraft}
-                className="shrink-0 rounded-md border border-amber-300 bg-white px-3 py-1 text-xs font-medium text-amber-800 hover:bg-amber-100"
-              >
-                Retry drafting
-              </button>
-            </div>
-          </div>
-          <ArticleEditor
-            article={article}
-            title={title}
-            content={content}
-            media={media}
-            selectedClaim={selectedClaim}
-            onTitleChange={setTitle}
-            onClaimChange={onClaimChange}
-            onSelect={setSelectedClaim}
-            patchContent={patchContent}
-            onMediaUploaded={addMediaToState}
-            onServerWriteStart={beginServerWrite}
-            onServerWriteEnd={endServerWrite}
-          />
-        </div>
       )}
 
       {status === 'ready' &&
@@ -311,6 +389,8 @@ export default function ArticleWorkspace({ article: initial }: Props) {
             onMediaUploaded={addMediaToState}
             onServerWriteStart={beginServerWrite}
             onServerWriteEnd={endServerWrite}
+            onRetryFailed={retryDraft}
+            onJumpUnverified={jumpToNextUnverified}
           />
         ))}
     </div>

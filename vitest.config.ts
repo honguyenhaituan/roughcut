@@ -12,7 +12,11 @@ export default defineConfig({
     setupFiles: ['./vitest.setup.ts'],
     // Unit tests sit next to source; integration tests in tests/integration.
     // E2E (tests/e2e/*.spec.ts) is run by Playwright, not Vitest.
-    include: ['src/**/*.test.{ts,tsx}', 'tests/integration/**/*.test.{ts,tsx}'],
+    include: [
+      'src/**/*.test.{ts,tsx}',
+      'tests/integration/**/*.test.{ts,tsx}',
+      'tests/golden/**/*.test.{ts,tsx}',
+    ],
     alias: {
       // server-only throws when imported outside a Server Component; stub it so
       // server-layer modules can be unit-tested.

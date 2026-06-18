@@ -38,6 +38,7 @@
     "react-dom": "19.2.3",
     "server-only": "^0.0.1",
     "swr": "^2.4.1",
+    "workflow": "4.5.0",
     "zod": "^4.4.3"
   },
   "devDependencies": {

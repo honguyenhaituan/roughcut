@@ -1,7 +1,8 @@
 import { notFound, redirect } from 'next/navigation';
 import { getSessionUser } from '@/server/auth';
 import { articleService } from '@/server/services/article.service';
-import type { ArticleContent, Segment, Media } from '@/types';
+import { jobService } from '@/server/services/job.service';
+import type { ArticleContent, ArticleStatus, Segment, Media } from '@/types';
 import ArticleWorkspace from './ArticleWorkspace';
 
 interface Props {
@@ -17,19 +18,22 @@ export default async function ArticlePage({ params }: Props) {
   const a = await articleService.get(id, user.userId);
   if (!a) notFound();
 
+  const initialJob = await jobService.latest(id, user.userId);
+
   return (
     <ArticleWorkspace
       article={{
         id: a.id,
         title: a.title,
         articleType: a.articleType,
-        status: a.status as 'planned' | 'drafting' | 'ready',
+        status: a.status as ArticleStatus,
         content: a.content as ArticleContent,
         sourceSegments: a.sourceSegments as Segment[],
         media: a.media as Media[],
         published: a.published,
         publicId: a.publicId,
       }}
+      initialJob={initialJob}
     />
   );
 }

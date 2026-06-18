@@ -1,8 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { start } from 'workflow/api';
 import { getSessionUser } from '@/server/auth';
 import { articleService } from '@/server/services/article.service';
-
-export const maxDuration = 60;
+import { jobService } from '@/server/services/job.service';
+import { draftWorkflow } from '@/workflows/draft.workflow';
 
 export async function POST(
   req: NextRequest,
@@ -13,17 +14,19 @@ export async function POST(
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   const { sectionIds } = await req.json().catch(() => ({}));
   try {
-    const updated = await articleService.draftSections(
-      (await params).id,
+    const { id } = await params;
+    const { jobId, leaves } = await articleService.beginDraft(
+      id,
       user.userId,
       sectionIds,
     );
-    return NextResponse.json(updated);
+    const run = await start(draftWorkflow, [id, jobId, leaves]);
+    await jobService.setRunId(jobId, run.runId);
+    return NextResponse.json({ id });
   } catch (e) {
     const msg = (e as Error).message;
-    return NextResponse.json(
-      { error: msg },
-      { status: msg === 'NOT_FOUND' ? 404 : 500 },
-    );
+    const status =
+      msg === 'NOT_FOUND' ? 404 : msg === 'JOB_ALREADY_ACTIVE' ? 409 : 500;
+    return NextResponse.json({ error: msg }, { status });
   }
 }

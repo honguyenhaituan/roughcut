@@ -1,22 +1,27 @@
 import 'server-only';
 import { generateObject } from 'ai';
-import { model } from '@/server/llm/client';
+import { model, logLlm, callOpts } from '@/server/llm/client';
 import {
   resegmentOutputSchema,
   type Segment,
 } from '@/server/validations/article.schema';
 import { RESEGMENT_SYSTEM, resegmentUser } from '@/server/llm/prompts';
-import { atomize, MAX_POOL_CHARS, type Atom } from './parse.service';
+import { type Atom } from './parse.service';
 
 // Returns the atom indices where each new segment begins. Injectable so the
 // reconstruction/validation/fallback logic can be tested without an LLM call.
 export type Grouper = (atoms: Atom[]) => Promise<number[]>;
 
-export function validStarts(starts: number[], n: number): boolean {
-  return (
-    Array.isArray(starts) &&
-    starts.every((s) => Number.isInteger(s) && s >= 0 && s < n)
-  );
+// `starts` must be in-range non-negative integers. The granularity floor rejects
+// boundaries so coarse that fewer than ceil(n / floorK) segments would result.
+// With floorK=8 this only catches a degenerate collapse into 1–2 blobs — it does
+// NOT drive merging (the prompt does); legitimate same-idea grouping clears it.
+export function validStarts(starts: number[], n: number, floorK = 8): boolean {
+  if (!Array.isArray(starts)) return false;
+  if (!starts.every((s) => Number.isInteger(s) && s >= 0 && s < n))
+    return false;
+  const segmentCount = new Set(starts).size;
+  return segmentCount >= Math.ceil(n / floorK);
 }
 
 // Reconstructs segments by concatenating the VERBATIM text of grouped atoms —
@@ -30,6 +35,7 @@ export function buildSegments(atoms: Atom[], starts: number[]): Segment[] {
       id: `S${i + 1}`,
       text: group.map((a) => a.text).join(' '),
       fileName: group[0].fileName,
+      kind: 'prose',
     };
   });
 }
@@ -42,47 +48,47 @@ function fileBoundaryStarts(atoms: Atom[]): number[] {
   return starts;
 }
 
-function capAtoms(atoms: Atom[]): { atoms: Atom[]; truncated: boolean } {
-  let total = 0;
-  const out: Atom[] = [];
-  for (const a of atoms) {
-    if (total + a.text.length > MAX_POOL_CHARS) {
-      return { atoms: out, truncated: true };
-    }
-    total += a.text.length;
-    out.push(a);
-  }
-  return { atoms: out, truncated: false };
-}
-
-const llmGrouper: Grouper = async (atoms) => {
-  const { object } = await generateObject({
+const defaultGrouper: Grouper = async (atoms) => {
+  const started = Date.now();
+  const { object, usage, finishReason } = await generateObject({
     model: model(),
     schema: resegmentOutputSchema,
     system: RESEGMENT_SYSTEM,
     prompt: resegmentUser(atoms),
     maxRetries: 1,
+    ...callOpts('low'),
   });
+  logLlm(
+    `group:${atoms.length}atoms`,
+    Date.now() - started,
+    usage,
+    finishReason,
+  );
   return object.segmentStarts;
 };
 
-export async function segmentSources(
-  sources: { fileName: string; text: string }[],
-  fallback: { segments: Segment[]; truncated: boolean },
-  grouper: Grouper = llmGrouper,
-): Promise<{ segments: Segment[]; truncated: boolean }> {
-  const { atoms, truncated } = capAtoms(
-    sources.flatMap((s) => atomize(s.text, s.fileName)),
-  );
-  if (atoms.length === 0) return fallback;
+// "Segmenting" stage. Deterministic candidate = one segment per PROSE atom
+// (headings are structural hints only — never citable). The LLM then proposes
+// coarser boundaries to repair atoms that were split mid-fact; if it throws,
+// returns out-of-range indices, or violates the granularity floor, we keep the
+// fine per-atom segments. The result is always verbatim and exhaustive.
+export async function segmentAtoms(
+  atoms: Atom[],
+  grouper: Grouper = defaultGrouper,
+): Promise<Segment[]> {
+  const prose = atoms.filter((a) => a.kind !== 'heading');
+  if (prose.length === 0) return [];
+
+  const perAtom = prose.map((_, i) => i);
   try {
-    const llmStarts = await grouper(atoms);
-    if (!validStarts(llmStarts, atoms.length)) return fallback;
+    const llmStarts = await grouper(prose);
+    if (!validStarts(llmStarts, prose.length))
+      return buildSegments(prose, perAtom);
     const starts = [
-      ...new Set([...llmStarts, ...fileBoundaryStarts(atoms)]),
+      ...new Set([...llmStarts, ...fileBoundaryStarts(prose)]),
     ].sort((a, b) => a - b);
-    return { segments: buildSegments(atoms, starts), truncated };
+    return buildSegments(prose, starts);
   } catch {
-    return fallback;
+    return buildSegments(prose, perAtom);
   }
 }

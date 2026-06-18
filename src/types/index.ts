@@ -3,10 +3,11 @@ export type Nullable<T> = T | null;
 export type {
   Claim,
   ArticleContent,
+  ArticleStatus,
   Segment,
+  Subsection,
   Media,
   PlanOutput,
-  DraftOutput,
 } from '@/server/validations/article.schema';
 
 export interface ApiErrorResponse {

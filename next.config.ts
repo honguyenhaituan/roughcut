@@ -1,5 +1,6 @@
 import type { NextConfig } from 'next';
 import withPWAInit from '@ducanh2912/next-pwa';
+import { withWorkflow } from 'workflow/next';
 
 const withPWA = withPWAInit({
   dest: 'public',
@@ -26,4 +27,4 @@ const nextConfig: NextConfig = {
   },
 };
 
-export default withPWA(nextConfig);
+export default withWorkflow(withPWA(nextConfig));

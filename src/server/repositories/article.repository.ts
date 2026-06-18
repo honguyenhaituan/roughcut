@@ -6,6 +6,8 @@ export const articleRepository = {
   create: (data: Prisma.ArticleUncheckedCreateInput) =>
     prisma.article.create({ data }),
 
+  findById: (id: string) => prisma.article.findUnique({ where: { id } }),
+
   findByIdForUser: (id: string, userId: string) =>
     prisma.article.findFirst({ where: { id, userId } }),
 
@@ -24,11 +26,17 @@ export const articleRepository = {
         status: true,
         updatedAt: true,
         published: true,
+        publicId: true,
       },
     }),
 
   update: (id: string, userId: string, data: Prisma.ArticleUpdateInput) =>
     prisma.article.updateMany({ where: { id, userId }, data }),
+
+  // Owner-agnostic — for workflow steps only. Ownership is verified at the
+  // route before start(); steps operate on a trusted articleId.
+  updateById: (id: string, data: Prisma.ArticleUpdateInput) =>
+    prisma.article.update({ where: { id }, data }),
 
   // updateMany/deleteMany with { id, userId } make ownership part of the WHERE
   // clause — no rows are touched if the caller isn't the owner.

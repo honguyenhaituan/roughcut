@@ -27,8 +27,25 @@ export function articleToMarkdown(article: {
     out.push(`## ${s.heading}`, '');
     const img = imageSrc(media, s.imageId);
     if (img) out.push(`![${s.heading}](${img})`, '');
-    const body = s.body.map((cl) => cl.text).join(' ');
-    if (body) out.push(body, '');
+    const lead = s.body
+      .map((cl) => cl.text.trim())
+      .filter(Boolean)
+      .join('\n\n');
+    if (lead) out.push(lead, '');
+    for (const sub of s.subsections ?? []) {
+      out.push(`### ${sub.heading}`, '');
+      const subImg = imageSrc(media, sub.imageId ?? null);
+      if (subImg) out.push(`![${sub.heading}](${subImg})`, '');
+      const subBody = sub.body
+        .map((cl) => cl.text.trim())
+        .filter(Boolean)
+        .join('\n\n');
+      if (subBody) out.push(subBody, '');
+      if (sub.tips?.length) {
+        for (const t of sub.tips) out.push(`- ${t.text}`);
+        out.push('');
+      }
+    }
   }
 
   const list = (title: string, items: { text: string }[]) => {

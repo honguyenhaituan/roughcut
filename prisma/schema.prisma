@@ -29,12 +29,39 @@ model Article {
   status         String   @default("planned")
   content        Json
   sourceSegments Json
+  // Heading lines extracted during segmentation (kept out of the citable pool)
+  // and fed to the outliner as structural hints. Null for legacy articles.
+  headingHints   Json?
   media          Json
+  rawSources     Json?
   published      Boolean   @default(false)
   publishedAt    DateTime?
   publicId       String?   @unique
   createdAt      DateTime  @default(now())
   updatedAt      DateTime  @updatedAt
+  jobs           Job[]
 
   @@index([userId])
+}
+
+model Job {
+  id        String   @id @default(cuid())
+  articleId String
+  article   Article  @relation(fields: [articleId], references: [id], onDelete: Cascade)
+  kind      String // 'plan' | 'draft'
+  status    String   @default("queued") // 'queued' | 'running' | 'completed' | 'failed'
+  phase     String?
+  current   Int      @default(0)
+  total     Int      @default(0)
+  // Per-section drafting progress for draft jobs: [{ id, heading, status }].
+  // Written batch-at-a-time from the workflow orchestrator (never the concurrent
+  // section steps) so there is no read-modify-write race. Null for plan jobs.
+  sections  Json?
+  error     String?
+  runId     String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([articleId])
+  @@index([articleId, status])
 }
